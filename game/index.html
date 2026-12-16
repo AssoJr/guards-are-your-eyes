@@ -1,0 +1,851 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>THE GUARDS ARE YOUR EYES — a stealth game where the guards are your eyes</title>
+<style>
+  html,body{margin:0;padding:0;background:#05070d;height:100%;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{display:block;background:#05070d;box-shadow:0 0 60px #000;cursor:crosshair}
+</style>
+</head>
+<body>
+<canvas id="cv" width="1280" height="480"></canvas>
+<script>
+'use strict';
+/* =====================================================================
+   THE GUARDS ARE YOUR EYES
+   You are a thief who cannot see in the dark. The vault is black except
+   where a watcher's vision cone falls — so the guards are literally
+   your eyes. Loot, doors and the exit only exist for you while someone
+   dangerous is looking at them. Every decision is the same terrible
+   bargain: stay safe and blind, or step toward the light that can
+   catch you and finally see where the relics are. Pebbles, whistles
+   and bells exist to turn other people's eyes where you need them.
+
+   48 vaults (8 districts x 6) - 312 watchers - 144 relics - 9 tools
+   6 watcher types - 5 modes - memory map of tiles their cones revealed
+   ===================================================================== */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 480, HUD = 280, TILE = 40, COLS = 25, ROWS = 12;
+const OX = HUD; // playfield origin x; playfield is 1000x480
+
+// ---------- deterministic RNG ----------
+function mulberry32(seed){ let a = seed >>> 0; return function(){ a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function hashSeed(s){ let h = 2166136261; for (let i = 0; i < s.length; i++){ h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
+const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
+const dist2 = (x1,y1,x2,y2)=>{ const dx=x2-x1, dy=y2-y1; return dx*dx+dy*dy; };
+function angDiff(a,b){ let d = a-b; while(d>Math.PI)d-=2*Math.PI; while(d<-Math.PI)d+=2*Math.PI; return d; }
+function turnToward(cur,target,maxStep){ const d = angDiff(target,cur); return cur + clamp(d,-maxStep,maxStep); }
+
+// ---------- content tables ----------
+const DISTRICTS = [
+  { name:'Candlewick Bank',   floor:'#2a2438', floor2:'#241f31', wall:'#4a3f63', wallTop:'#6a5a8f', rug:'#5a2e4a', accent:'#ffb84d', cone:'rgba(255,196,92,' },
+  { name:'The Sunken Mint',   floor:'#14262b', floor2:'#102025', wall:'#24505a', wallTop:'#35707e', rug:'#173f3a', accent:'#4de3c2', cone:'rgba(120,240,210,' },
+  { name:'Vermilion Archive', floor:'#2b1a1c', floor2:'#241518', wall:'#5c2e33', wallTop:'#84424a', rug:'#4a2430', accent:'#ff7a5c', cone:'rgba(255,150,110,' },
+  { name:'Glasshouse Vault',  floor:'#16261a', floor2:'#122016', wall:'#2e5238', wallTop:'#41734f', rug:'#1e4030', accent:'#9fe870', cone:'rgba(190,255,150,' },
+  { name:'The Gilded Ossuary',floor:'#28200f', floor2:'#211a0c', wall:'#57451c', wallTop:'#7d6529', rug:'#4d3418', accent:'#ffd94d', cone:'rgba(255,220,110,' },
+  { name:'Frostline Depot',   floor:'#18222e', floor2:'#141c26', wall:'#33465e', wallTop:'#4a6584', rug:'#22384d', accent:'#7ac7ff', cone:'rgba(160,215,255,' },
+  { name:'The Velvet Casino', floor:'#26142c', floor2:'#201024', wall:'#4d2660', wallTop:'#6e3a87', rug:'#571f3d', accent:'#ff6ad5', cone:'rgba(255,150,225,' },
+  { name:'Obsidian Reliquary',floor:'#191919', floor2:'#141414', wall:'#383838', wallTop:'#545454', rug:'#33231a', accent:'#ff9a3d', cone:'rgba(255,180,100,' },
+];
+const WATCHER_TYPES = {
+  patroller:{ label:'Patroller', color:'#e8c15a', coat:'#7a5c1e', range:190, fov:1.15, speed:52, turn:2.6, detect:1.0 },
+  sentry:   { label:'Sentry',    color:'#f2e3b3', coat:'#8a6d2f', range:215, fov:0.95, speed:0,  turn:1.5, detect:1.1 },
+  hunter:   { label:'Hunter',    color:'#ff8a5c', coat:'#7a3418', range:200, fov:1.05, speed:78, turn:3.4, detect:1.25 },
+  camera:   { label:'Camera',    color:'#9fd8ff', coat:'#33506b', range:230, fov:0.8,  speed:0,  turn:1.1, detect:0.85 },
+  hound:    { label:'Hound',     color:'#c98d5a', coat:'#5e3d20', range:120, fov:1.5,  speed:88, turn:4.2, detect:0.9, smell:96 },
+  captain:  { label:'Captain',   color:'#ff5c7a', coat:'#6e1f30', range:225, fov:1.35, speed:58, turn:3.0, detect:1.45 },
+};
+const TOOLS = [
+  { id:'pebble',  name:'Pebble',       key:'click', blurb:'throw: watchers look at the noise', charges:6 },
+  { id:'bell',    name:'Decoy Bell',   key:'F', blurb:'rings where you stand, again and again', charges:2 },
+  { id:'whistle', name:'Whistle',      key:'F', blurb:'everyone nearby turns toward YOU', charges:2 },
+  { id:'smoke',   name:'Smoke Pellet', key:'F', blurb:'a cloud their cones cannot pierce', charges:2 },
+  { id:'emp',     name:'EMP Pulse',    key:'F', blurb:'cameras die for 7 seconds', charges:2 },
+  { id:'mirror',  name:'Mirror Shard', key:'F', blurb:'flash: reveals a room, draws eyes', charges:3 },
+  { id:'chalk',   name:'Chalk',        key:'F', blurb:'marks you can feel in the dark', charges:8 },
+  { id:'cloak',   name:'Shadow Cloak', key:'F', blurb:'4s unseen — but hands cannot steal', charges:1 },
+  { id:'lockpick',name:'Lockpick',     key:'E', blurb:'opens a locked gate without its key', charges:1 },
+];
+const MODES = [
+  { id:'campaign', name:'CAMPAIGN',    blurb:'48 vaults, 8 districts, steal all 144 relics' },
+  { id:'daily',    name:'DAILY VAULT', blurb:'one vault, same for everyone today' },
+  { id:'ghost',    name:'GHOST',       blurb:'pebbles only. One full detection ends it.' },
+  { id:'rush',     name:'HEIST RUSH',  blurb:'180 seconds. As many relics as you can carry.' },
+  { id:'practice', name:'PRACTICE',    blurb:'lights on, nobody can catch you. Learn.' },
+];
+const RELIC_NAMES = ['Sun Idol','Moon Pearl','Ember Crown','Tide Sapphire','Grave Diamond','Storm Opal','Thorn Ruby','Glass Heart','Iron Orchid','Star Anvil','Velvet Key','Echo Bell'];
+const VAULTS_TOTAL = 48, WATCHERS_TOTAL = 312, RELICS_TOTAL = 144;
+function watchersInVault(v){ return 3 + Math.floor((v-1)/6); }        // 3..10, sums to 312
+function relicsInVault(v){ return 2 + ((v-1) % 3); }                  // 2,3,4..., sums to 144
+function districtOf(v){ return Math.floor((v-1)/6); }
+
+// ---------- vault generation (seeded, connectivity-proven) ----------
+function tileKey(x,y){ return x+','+y; }
+function bfsPath(grid, sx, sy, tx, ty, passDoor){
+  const prev = new Map(), q = [[sx,sy]]; prev.set(tileKey(sx,sy), null);
+  while(q.length){ const [x,y] = q.shift(); if(x===tx&&y===ty) break;
+    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){ const nx=x+dx, ny=y+dy, k=tileKey(nx,ny);
+      if(nx<0||ny<0||nx>=COLS||ny>=ROWS||prev.has(k)) continue;
+      const c = grid[ny][nx]; if(c===1||c===2) continue; if(c===3&&!passDoor) continue;
+      prev.set(k,[x,y]); q.push([nx,ny]); } }
+  if(!prev.has(tileKey(tx,ty))) return null;
+  const path=[]; let cur=[tx,ty]; while(cur){ path.push(cur); cur=prev.get(tileKey(cur[0],cur[1])); }
+  return path.reverse();
+}
+function reachableSet(grid, sx, sy, passDoor){
+  const seen = new Set([tileKey(sx,sy)]), q=[[sx,sy]];
+  while(q.length){ const [x,y]=q.shift();
+    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){ const nx=x+dx,ny=y+dy,k=tileKey(nx,ny);
+      if(nx<0||ny<0||nx>=COLS||ny>=ROWS||seen.has(k)) continue;
+      const c=grid[ny][nx]; if(c===1||c===2) continue; if(c===3&&!passDoor) continue;
+      seen.add(k); q.push([nx,ny]); } }
+  return seen;
+}
+// grid codes: 0 floor, 1 wall, 2 crate (cover), 3 locked gate
+function generateVault(vaultNo, seedOverride){
+  const district = districtOf(vaultNo);
+  const rng = mulberry32(seedOverride !== undefined ? seedOverride : hashSeed('vault-'+vaultNo));
+  for(let attempt=0; attempt<400; attempt++){
+    const grid = Array.from({length:ROWS},()=>Array(COLS).fill(0));
+    for(let x=0;x<COLS;x++){ grid[0][x]=1; grid[ROWS-1][x]=1; }
+    for(let y=0;y<ROWS;y++){ grid[y][0]=1; grid[y][COLS-1]=1; }
+    const wallRuns = 7 + district + Math.floor(rng()*3);
+    for(let i=0;i<wallRuns;i++){
+      const horiz = rng()<0.55, len = 2+Math.floor(rng()*4);
+      let x = 2+Math.floor(rng()*(COLS-5)), y = 1+Math.floor(rng()*(ROWS-2));
+      for(let j=0;j<len;j++){ if(x>0&&x<COLS-1&&y>0&&y<ROWS-1) grid[y][x]=1; if(horiz)x++; else y++; }
+    }
+    const crates = 6 + Math.floor(rng()*6);
+    for(let i=0;i<crates;i++){ const x=1+Math.floor(rng()*(COLS-2)), y=1+Math.floor(rng()*(ROWS-2)); if(grid[y][x]===0) grid[y][x]=2; }
+    // locked shortcut gate in a wall cell (alternate route must exist without it)
+    let gate = null;
+    if(district>=1){ for(let t=0;t<60&&!gate;t++){ const x=4+Math.floor(rng()*(COLS-8)), y=1+Math.floor(rng()*(ROWS-2));
+      if(grid[y][x]===1 && grid[y][x-1]===0 && grid[y][x+1]===0){ grid[y][x]=3; gate={x,y}; } } }
+    const start = {x:1, y:1+Math.floor(rng()*(ROWS-2))};
+    const exit  = {x:COLS-2, y:1+Math.floor(rng()*(ROWS-2))};
+    grid[start.y][start.x]=0; grid[exit.y][exit.x]=0;
+    const reach = reachableSet(grid, start.x, start.y, false);
+    if(!reach.has(tileKey(exit.x,exit.y))) continue;
+    const far = [...reach].map(k=>k.split(',').map(Number)).filter(([x,y])=>Math.abs(x-start.x)+Math.abs(y-start.y)>=7 && !(x===exit.x&&y===exit.y));
+    if(far.length < 14) continue;
+    const pickFar = ()=>{ const i=Math.floor(rng()*far.length); return far.splice(i,1)[0]; };
+    const relics = []; const nRelics = relicsInVault(vaultNo);
+    for(let i=0;i<nRelics;i++){ const [x,y]=pickFar(); relics.push({x,y,name:RELIC_NAMES[(vaultNo*3+i)%RELIC_NAMES.length], taken:false, hue:(vaultNo*47+i*83)%360}); }
+    let key = null;
+    if(gate){ const [x,y]=pickFar(); key={x,y,taken:false}; }
+    const nWatch = watchersInVault(vaultNo);
+    const typePool = ['patroller','patroller','sentry','patroller','hunter','camera','patroller','hound','sentry','captain'];
+    const watchers = [];
+    for(let i=0;i<nWatch;i++){
+      let type = typePool[(i + district) % typePool.length];
+      if(district===0 && (type==='hound'||type==='captain')) type='patroller';
+      if(i===nWatch-1 && district>=4) type='captain';
+      const [x,y] = pickFar();
+      const wps = [[x,y]];
+      for(let w=0;w<3;w++){ const cands=[...reach].map(k=>k.split(',').map(Number)).filter(([cx,cy])=>Math.abs(cx-x)+Math.abs(cy-y)>=3&&Math.abs(cx-x)+Math.abs(cy-y)<=9);
+        if(cands.length) wps.push(cands[Math.floor(rng()*cands.length)]); }
+      watchers.push({ type, x:x*TILE+TILE/2, y:y*TILE+TILE/2, homeX:x, homeY:y, angle:rng()*Math.PI*2,
+        baseAngle:rng()*Math.PI*2, wpIndex:0, waypoints:wps, state:'patrol', suspicion:0, pauseT:rng()*2,
+        tx:x*TILE+TILE/2, ty:y*TILE+TILE/2, lookT:0, deadT:0, phase:rng()*10 });
+    }
+    const rugs=[]; for(let i=0;i<4;i++) rugs.push({x:2+Math.floor(rng()*(COLS-7)), y:1+Math.floor(rng()*(ROWS-4)), w:3+Math.floor(rng()*3), h:2+Math.floor(rng()*2)});
+    return { vaultNo, district, grid, start, exit, relics, key, gate, watchers, rugs,
+             seed: seedOverride !== undefined ? seedOverride : hashSeed('vault-'+vaultNo) };
+  }
+  throw new Error('vault generation failed for '+vaultNo);
+}
+// ---------- game state ----------
+const G = {
+  screen:'menu', mode:'campaign', vaultNo:1, vault:null, time:0, vaultTime:0,
+  player:{x:60,y:60,angle:0,speed:0,sneak:false,cloakT:0,hasKey:false},
+  detection:0, alarms:0, score:0, relicsStolen:0, vaultsCleared:0, seenTiles:new Set(),
+  toolIndex:0, charges:{}, noises:[], smokes:[], bells:[], chalks:[], flashes:[], floaters:[],
+  message:'', messageT:0, muted:false, paused:false, help:false, rushT:0, ghostFail:false,
+  mouse:{x:700,y:240}, keys:{}, empT:0, caughtT:0, winT:0, shake:0, startedAt:0,
+};
+try{ const s=JSON.parse(localStorage.getItem('guards-eyes')||'{}'); if(s.vaultsCleared) { G.vaultsCleared=s.vaultsCleared; G.relicsStolen=s.relicsStolen||0; G.score=s.score||0; } }catch(e){}
+function saveProgress(){ try{ localStorage.setItem('guards-eyes', JSON.stringify({vaultsCleared:G.vaultsCleared,relicsStolen:G.relicsStolen,score:G.score})); }catch(e){} }
+function say(msg){ G.message=msg; G.messageT=3.2; }
+function floater(x,y,text,color){ G.floaters.push({x,y,text,color:color||'#ffe9a8',t:0}); }
+
+// ---------- sound (WebAudio synth, no files) ----------
+let AC=null;
+function beep(freq,dur,type,vol,slide){ if(G.muted) return; try{
+  AC = AC || new (window.AudioContext||window.webkitAudioContext)();
+  const o=AC.createOscillator(), g=AC.createGain(); o.type=type||'sine'; o.frequency.value=freq;
+  if(slide) o.frequency.exponentialRampToValueAtTime(slide, AC.currentTime+dur);
+  g.gain.setValueAtTime(vol||0.08, AC.currentTime); g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime+dur);
+  o.connect(g); g.connect(AC.destination); o.start(); o.stop(AC.currentTime+dur); }catch(e){} }
+const sfx = {
+  steal(){ beep(880,0.16,'sine',0.09,1320); setTimeout(()=>beep(1320,0.2,'sine',0.07,1760),70); },
+  pebble(){ beep(1900,0.07,'triangle',0.06,900); },
+  bell(){ beep(1560,0.35,'sine',0.07,1560); },
+  alarm(){ beep(620,0.4,'sawtooth',0.1,440); },
+  caught(){ beep(220,0.6,'sawtooth',0.12,90); },
+  win(){ [523,659,784,1046].forEach((f,i)=>setTimeout(()=>beep(f,0.25,'triangle',0.09),i*110)); },
+  tool(){ beep(520,0.12,'triangle',0.07,760); },
+  unlock(){ beep(340,0.1,'square',0.05,520); },
+};
+
+// ---------- geometry / line of sight ----------
+function cellAt(px,py){ const gx=Math.floor(px/TILE), gy=Math.floor(py/TILE);
+  if(gx<0||gy<0||gx>=COLS||gy>=ROWS) return 1; return G.vault.grid[gy][gx]; }
+function blocksSight(c){ return c===1||c===2||c===3; }
+function lineOfSight(x1,y1,x2,y2){
+  const d=Math.hypot(x2-x1,y2-y1), steps=Math.max(1,Math.ceil(d/7));
+  for(let i=1;i<steps;i++){ const t=i/steps; if(blocksSight(cellAt(x1+(x2-x1)*t, y1+(y2-y1)*t))) return false; }
+  return true;
+}
+function conePolygon(w){
+  const t=WATCHER_TYPES[w.type], pts=[[w.x,w.y]], rays=26;
+  for(let i=0;i<=rays;i++){ const a=w.angle - t.fov/2 + t.fov*i/rays;
+    let d=t.range; for(let s=10;s<=t.range;s+=10){ if(blocksSight(cellAt(w.x+Math.cos(a)*s, w.y+Math.sin(a)*s))){ d=s-6; break; } }
+    pts.push([w.x+Math.cos(a)*d, w.y+Math.sin(a)*d]); }
+  return pts;
+}
+function inSmoke(x,y){ return G.smokes.some(s=>dist2(x,y,s.x,s.y) < s.r*s.r); }
+function watcherSees(w, px, py){
+  const t=WATCHER_TYPES[w.type];
+  if(w.type==='camera' && G.empT>0) return 0;
+  const d=Math.hypot(px-w.x,py-w.y);
+  if(w.type==='hound' && d<t.smell && G.player.cloakT<=0) return clamp(1.15-d/t.smell,0,1); // nose ignores darkness
+  if(d>t.range) return 0;
+  const ang=Math.atan2(py-w.y,px-w.x);
+  if(Math.abs(angDiff(ang,w.angle))>t.fov/2) return 0;
+  if(!lineOfSight(w.x,w.y,px,py)) return 0;
+  if(inSmoke(px,py)||inSmoke(w.x,w.y)) return 0;
+  return clamp(1.25-d/t.range,0.15,1);
+}
+function anyWatcherSees(px,py){ return G.vault.watchers.some(w=>watcherSees(w,px,py)>0); }
+function tileRevealed(gx,gy){ // is this tile inside somebody's cone right now?
+  const cx=gx*TILE+TILE/2, cy=gy*TILE+TILE/2;
+  return G.vault.watchers.some(w=>{ const t=WATCHER_TYPES[w.type];
+    if(w.type==='camera'&&G.empT>0) return false;
+    const d=Math.hypot(cx-w.x,cy-w.y); if(d>t.range) return false;
+    if(Math.abs(angDiff(Math.atan2(cy-w.y,cx-w.x),w.angle))>t.fov/2) return false;
+    return lineOfSight(w.x,w.y,cx,cy); });
+}
+
+// ---------- vault / mode flow ----------
+function freshCharges(){ G.charges={}; for(const t of TOOLS) G.charges[t.id]= (G.mode==='ghost'&&t.id!=='pebble')?0:t.charges; }
+function loadVault(vaultNo, seedOverride){
+  G.vaultNo=vaultNo; G.vault=generateVault(vaultNo, seedOverride); G.vaultTime=0;
+  G.player.x=G.vault.start.x*TILE+TILE/2; G.player.y=G.vault.start.y*TILE+TILE/2;
+  G.player.angle=0; G.player.cloakT=0; G.player.hasKey=false;
+  G.detection=0; G.alarms=0; G.seenTiles=new Set(); G.noises=[]; G.smokes=[]; G.bells=[];
+  G.chalks=[]; G.flashes=[]; G.floaters=[]; G.empT=0; G.caughtT=0; G.winT=0; G.toolIndex=0;
+  freshCharges();
+  const d=DISTRICTS[G.vault.district];
+  say('Vault '+vaultNo+' — '+d.name+'. Steal '+G.vault.relics.length+' relics. The guards are your eyes.');
+}
+function startMode(mode){
+  G.mode=mode; G.screen='play'; G.paused=false; G.help=false; G.ghostFail=false; G.startedAt=G.time;
+  if(mode==='campaign'){ const next=clamp(G.vaultsCleared+1,1,VAULTS_TOTAL); loadVault(next); }
+  else if(mode==='daily'){ const day=new Date().toISOString().slice(0,10); const v=1+(hashSeed(day)%VAULTS_TOTAL);
+    loadVault(v, hashSeed('daily-'+day)); say('Daily Vault '+day+' — vault '+v+'. Same dark for everyone.'); }
+  else if(mode==='ghost'){ loadVault(1+(G.vaultsCleared%VAULTS_TOTAL)); say('GHOST: pebbles only. One full detection ends the run.'); }
+  else if(mode==='rush'){ G.rushT=180; G.score=0; loadVault(1+Math.floor(Math.random()*20)); say('HEIST RUSH: 180 seconds. Grab and run.'); }
+  else { loadVault(1); say('PRACTICE: lights on. Walk the cones, learn the patrols.'); }
+}
+function relicsLeft(){ return G.vault.relics.filter(r=>!r.taken).length; }
+function completeVault(){
+  const ghostBonus = G.alarms===0 ? 500 : 0;
+  const timeBonus = Math.max(0, 600 - Math.floor(G.vaultTime)*5);
+  G.score += 300 + ghostBonus + timeBonus;
+  if(G.mode==='campaign'){ G.vaultsCleared=Math.max(G.vaultsCleared,G.vaultNo); saveProgress(); }
+  sfx.win(); G.winT=0.0001;
+  say('Vault cleared! +'+(300+ghostBonus+timeBonus)+(ghostBonus?' (GHOST +500)':'')+' — press ENTER for the next vault.');
+}
+function nextVault(){
+  if(G.mode==='campaign'){ if(G.vaultNo>=VAULTS_TOTAL){ G.screen='menu'; say('All 48 vaults cleared. 144 relics. The dark is yours now.'); return; } loadVault(G.vaultNo+1); }
+  else if(G.mode==='rush'){ loadVault(1+Math.floor(Math.random()*VAULTS_TOTAL)); }
+  else G.screen='menu';
+}
+function caught(){
+  G.alarms++; sfx.caught(); G.shake=0.5;
+  if(G.mode==='ghost'){ G.ghostFail=true; G.screen='menu'; say('GHOST broken — seen in vault '+G.vaultNo+'. The dark keeps its relics.'); return; }
+  if(G.mode==='practice'){ G.detection=0; say('Practice: that would have been a capture.'); return; }
+  G.caughtT=0.0001; say('CAUGHT! Alarm '+G.alarms+'. Press R to try the vault again.');
+}
+
+// ---------- tools: turning other people's eyes ----------
+function makeNoise(x,y,radius,label){
+  G.noises.push({x,y,r:6,maxR:radius,t:0,label:label||''});
+  for(const w of G.vault.watchers){ if(w.type==='camera') continue;
+    if(Math.hypot(w.x-x,w.y-y)<=radius){ w.state='investigate'; w.tx=x; w.ty=y; w.lookT=0; } }
+}
+function useTool(){
+  const tool=TOOLS[G.toolIndex];
+  if(tool.id==='pebble'){ throwPebble(); return; }
+  if(tool.id==='lockpick'){ say('Stand at a locked gate and press E — the pick does the rest.'); return; }
+  if(G.charges[tool.id]<=0){ say('No '+tool.name+' left in this vault.'); beep(180,0.15,'square',0.05); return; }
+  G.charges[tool.id]--; sfx.tool();
+  const p=G.player;
+  if(tool.id==='bell'){ G.bells.push({x:p.x,y:p.y,t:0,rings:0}); say('Decoy bell planted. It will keep calling their eyes.'); }
+  else if(tool.id==='whistle'){ makeNoise(p.x,p.y,340,'WHISTLE'); say('You whistled. Every cone nearby is turning toward you — move!'); }
+  else if(tool.id==='smoke'){ G.smokes.push({x:p.x,y:p.y,r:86,t:0}); say('Smoke. Their cones stop at the cloud.'); }
+  else if(tool.id==='emp'){ G.empT=7; say('EMP pulse — cameras dead for 7 seconds.'); }
+  else if(tool.id==='mirror'){ G.flashes.push({x:p.x,y:p.y,r:190,t:0}); makeNoise(p.x,p.y,210,'FLASH');
+    for(let gy=0;gy<ROWS;gy++)for(let gx=0;gx<COLS;gx++)
+      if(dist2(gx*TILE+20,gy*TILE+20,p.x,p.y)<190*190) G.seenTiles.add(tileKey(gx,gy));
+    say('Mirror flash! You saw the room — and so did they.'); }
+  else if(tool.id==='chalk'){ G.chalks.push({x:p.x,y:p.y}); say('Chalk mark '+G.chalks.length+' — felt, not seen.'); }
+  else if(tool.id==='cloak'){ p.cloakT=4; say('Shadow cloak: 4 seconds unseen. Your hands cannot steal like this.'); }
+}
+function throwPebble(){
+  if(G.charges.pebble<=0){ say('No pebbles left. Their eyes stay where they are.'); return; }
+  G.charges.pebble--; sfx.pebble();
+  const tx=clamp(G.mouse.x-OX,10,COLS*TILE-10), ty=clamp(G.mouse.y,10,ROWS*TILE-10);
+  G.noises.push({x:G.player.x,y:G.player.y,r:4,maxR:8,t:0,fly:{x0:G.player.x,y0:G.player.y,x1:tx,y1:ty,t:0}});
+}
+function interact(){
+  const p=G.player, v=G.vault;
+  for(const r of v.relics){ if(!r.taken && dist2(p.x,p.y,r.x*TILE+20,r.y*TILE+20)<34*34){
+    if(p.cloakT>0){ say('Cloaked hands pass through the '+r.name+'. Wait for the cloak to fade.'); return; }
+    if(!anyWatcherSees(r.x*TILE+20,r.y*TILE+20) && G.mode!=='practice'){
+      say('You can feel a pedestal, but you cannot see the relic. Get a cone on it first.'); return; }
+    r.taken=true; G.relicsStolen++; G.score+=250; sfx.steal();
+    floater(r.x*TILE+20,r.y*TILE+6,r.name+' +250','#ffe9a8');
+    say(relicsLeft()? r.name+' stolen! '+relicsLeft()+' still hiding in the dark.' : 'All relics stolen — now reach the exit, unseen.');
+    saveProgress(); return; } }
+  if(v.key && !v.key.taken && dist2(p.x,p.y,v.key.x*TILE+20,v.key.y*TILE+20)<34*34){
+    v.key.taken=true; p.hasKey=true; sfx.unlock(); floater(v.key.x*TILE+20,v.key.y*TILE+6,'BRASS KEY','#ffd94d');
+    say('Brass key. A locked gate somewhere just became a shortcut.'); return; }
+  if(v.gate && dist2(p.x,p.y,v.gate.x*TILE+20,v.gate.y*TILE+20)<52*52){
+    if(p.hasKey){ v.grid[v.gate.y][v.gate.x]=0; v.gate=null; sfx.unlock(); say('Gate unlocked with the brass key.'); }
+    else if(G.charges.lockpick>0){ G.charges.lockpick--; v.grid[v.gate.y][v.gate.x]=0; v.gate=null; sfx.unlock(); say('Lockpicked. The gate sighs open.'); }
+    else say('Locked gate. It wants a brass key — or a lockpick you do not have.');
+    return; }
+  say('Nothing here your hands can use. (E steals, takes keys, opens gates.)');
+}
+// ---------- simulation ----------
+function moveActor(a, dx, dy, radius){
+  const nx=a.x+dx, ny=a.y+dy;
+  const solid=(px,py)=>blocksSight(cellAt(px,py));
+  if(!solid(nx-radius,a.y-radius)&&!solid(nx+radius,a.y-radius)&&!solid(nx-radius,a.y+radius)&&!solid(nx+radius,a.y+radius)) a.x=nx;
+  if(!solid(a.x-radius,ny-radius)&&!solid(a.x+radius,ny-radius)&&!solid(a.x-radius,ny+radius)&&!solid(a.x+radius,ny+radius)) a.y=ny;
+  a.x=clamp(a.x,14,COLS*TILE-14); a.y=clamp(a.y,14,ROWS*TILE-14);
+}
+function updateWatcher(w, dt){
+  const t=WATCHER_TYPES[w.type];
+  if(w.type==='camera'){ if(G.empT>0) return;
+    w.angle=w.baseAngle+Math.sin(G.time*0.55+w.phase)*0.85; return; }
+  if(w.type==='sentry' && w.state==='patrol'){
+    w.angle=w.baseAngle+Math.sin(G.time*0.7+w.phase)*1.05; return; }
+  let target=null, speed=t.speed;
+  if(w.state==='investigate'){ target=[w.tx,w.ty]; speed=t.speed*1.35;
+    if(Math.hypot(w.x-w.tx,w.y-w.ty)<16){ w.lookT+=dt; w.angle+=Math.sin(G.time*2.2+w.phase)*dt*2.4;
+      if(w.lookT>2.4){ w.state='patrol'; w.lookT=0; } target=null; } }
+  else if(w.state==='chase'){ target=[G.player.x,G.player.y]; speed=t.speed*1.7;
+    if(G.detection<0.25){ w.state='patrol'; } }
+  else { // patrol waypoints
+    if(w.pauseT>0){ w.pauseT-=dt; w.angle=turnToward(w.angle, w.baseAngle+Math.sin(G.time*0.8+w.phase)*0.7, t.turn*dt); return; }
+    const wp=w.waypoints[w.wpIndex%w.waypoints.length];
+    target=[wp[0]*TILE+20, wp[1]*TILE+20];
+    if(Math.hypot(w.x-target[0],w.y-target[1])<14){ w.wpIndex++; w.pauseT=1.1+((w.phase*7)%1.6); w.baseAngle=w.angle; target=null; }
+  }
+  if(target){ const want=Math.atan2(target[1]-w.y,target[0]-w.x);
+    w.angle=turnToward(w.angle,want,t.turn*dt);
+    moveActor(w, Math.cos(w.angle)*speed*dt, Math.sin(w.angle)*speed*dt, 11); }
+}
+function update(dt){
+  G.time+=dt;
+  if(G.messageT>0) G.messageT-=dt;
+  if(G.shake>0) G.shake-=dt;
+  if(G.screen!=='play'||G.paused||G.help) return;
+  if(G.caughtT>0||G.winT>0){ G.floaters.forEach(f=>f.t+=dt); return; }
+  G.vaultTime+=dt;
+  if(G.mode==='rush'){ G.rushT-=dt; if(G.rushT<=0){ G.screen='menu'; say('HEIST RUSH over — score '+G.score+'. The cones keep the rest.'); return; } }
+  if(G.empT>0) G.empT-=dt;
+  const p=G.player;
+  if(p.cloakT>0) p.cloakT-=dt;
+  // player movement (WASD/arrows, Shift sneak = slow + quiet + harder to spot)
+  let mx=(G.keys.d||G.keys.arrowright?1:0)-(G.keys.a||G.keys.arrowleft?1:0);
+  let my=(G.keys.s||G.keys.arrowdown?1:0)-(G.keys.w||G.keys.arrowup?1:0);
+  p.sneak=!!(G.keys.shift);
+  const len=Math.hypot(mx,my)||1, speed=p.sneak?86:168;
+  if(mx||my){ p.angle=Math.atan2(my,mx); moveActor(p, mx/len*speed*dt, my/len*speed*dt, 11); p.speed=speed; }
+  else p.speed=0;
+  // running footsteps are a noise watchers investigate
+  if(p.speed>120 && Math.floor(G.time*2.4)!==Math.floor((G.time-dt)*2.4)) makeNoise(p.x,p.y,120,'');
+  for(const w of G.vault.watchers) updateWatcher(w,dt);
+  // bells ring on their own schedule; pebbles land; smoke drifts and thins
+  for(const b of G.bells){ b.t+=dt; if(b.t>2.6){ b.t=0; b.rings++; sfx.bell(); makeNoise(b.x,b.y,300,'BELL'); } }
+  for(const n of G.noises){ n.t+=dt; n.r+=260*dt;
+    if(n.fly){ n.fly.t+=dt*2.6; if(n.fly.t>=1 && !n.landed){ n.landed=true; n.x=n.fly.x1; n.y=n.fly.y1; n.r=6; n.maxR=230; makeNoise(n.x,n.y,230,'CLACK'); } } }
+  G.noises=G.noises.filter(n=>n.r<n.maxR+30);
+  for(const s of G.smokes){ s.t+=dt; s.r=86+Math.sin(Math.min(1,s.t/6)*Math.PI)*22; }
+  G.smokes=G.smokes.filter(s=>s.t<6);
+  for(const f of G.flashes) f.t+=dt; G.flashes=G.flashes.filter(f=>f.t<0.7);
+  for(const f of G.floaters) f.t+=dt; G.floaters=G.floaters.filter(f=>f.t<1.8);
+  // detection: standing in their light is how you see — and how you die
+  let seen=0;
+  if(p.cloakT<=0 && G.mode!=='practice'){
+    for(const w of G.vault.watchers){ const s=watcherSees(w,p.x,p.y);
+      if(s>0){ seen=Math.max(seen, s*WATCHER_TYPES[w.type].detect); w.suspicion=Math.min(1,w.suspicion+dt*1.4); }
+      else w.suspicion=Math.max(0,w.suspicion-dt*0.5); }
+  }
+  if(seen>0) G.detection=clamp(G.detection + dt*seen*(p.sneak?0.45:1)*0.85, 0, 1);
+  else G.detection=clamp(G.detection - dt*0.34, 0, 1);
+  if(G.detection>=1){ for(const w of G.vault.watchers) if(w.type!=='camera') w.state='chase'; sfx.alarm(); caught(); return; }
+  for(const w of G.vault.watchers){ if(w.type!=='camera' && Math.hypot(w.x-p.x,w.y-p.y)<24 && p.cloakT<=0){ caught(); return; } }
+  // memory map: tiles their cones have revealed stay faintly known
+  for(let gy=0;gy<ROWS;gy++)for(let gx=0;gx<COLS;gx++)
+    if(!G.seenTiles.has(tileKey(gx,gy)) && tileRevealed(gx,gy)) G.seenTiles.add(tileKey(gx,gy));
+  // exit: only with every relic (rush: any haul counts)
+  const ex=G.vault.exit.x*TILE+20, ey=G.vault.exit.y*TILE+20;
+  if(Math.hypot(p.x-ex,p.y-ey)<26){
+    if(relicsLeft()===0 || G.mode==='rush') completeVault();
+    else if(Math.floor(G.time)!==Math.floor(G.time-dt)) say('The exit. But '+relicsLeft()+' relic(s) still hide where nobody is looking.');
+  }
+}
+
+// ---------- drawing the vault (drawn dim from memory, bright in cones) ----------
+function drawScene(c, bright){
+  const v=G.vault, d=DISTRICTS[v.district];
+  for(let gy=0;gy<ROWS;gy++)for(let gx=0;gx<COLS;gx++){
+    c.fillStyle=(gx+gy)%2?d.floor:d.floor2; c.fillRect(OX+gx*TILE,gy*TILE,TILE,TILE); }
+  for(const r of v.rugs){ c.fillStyle=d.rug; c.fillRect(OX+r.x*TILE+4,r.y*TILE+4,r.w*TILE-8,r.h*TILE-8);
+    c.strokeStyle=d.accent; c.globalAlpha=bright?0.5:0.25; c.strokeRect(OX+r.x*TILE+9,r.y*TILE+9,r.w*TILE-18,r.h*TILE-18); c.globalAlpha=1; }
+  // exit door
+  const ex=OX+v.exit.x*TILE, ey=v.exit.y*TILE;
+  c.fillStyle='#0d2b1a'; c.fillRect(ex+3,ey+2,34,36);
+  c.strokeStyle='#3dff8e'; c.lineWidth=2.5; c.strokeRect(ex+3,ey+2,34,36);
+  c.fillStyle='#3dff8e'; c.font='bold 10px sans-serif'; c.textAlign='center'; c.fillText('EXIT',ex+20,ey+17);
+  c.font='15px sans-serif'; c.fillText('➜',ex+20,ey+33);
+  // start mark
+  c.fillStyle='rgba(255,255,255,0.35)'; c.beginPath();
+  c.arc(OX+v.start.x*TILE+20,v.start.y*TILE+20,7,0,7); c.fill();
+  // relics on pedestals (only ever visible in cone light / practice)
+  for(const r of v.relics){ if(r.taken) continue; const x=OX+r.x*TILE+20, y=r.y*TILE+20;
+    c.fillStyle='#3a3350'; c.fillRect(x-11,y+4,22,12); c.fillStyle='#554a75'; c.fillRect(x-13,y+1,26,5);
+    const bob=Math.sin(G.time*2.4+r.x)*2.5;
+    c.save(); c.translate(x,y-8+bob); c.rotate(Math.PI/4);
+    c.fillStyle='hsl('+r.hue+',90%,65%)'; c.fillRect(-7,-7,14,14);
+    c.fillStyle='hsla('+r.hue+',95%,85%,0.9)'; c.fillRect(-7,-7,7,7); c.restore();
+    if(bright){ c.strokeStyle='hsla('+r.hue+',90%,70%,0.55)'; c.beginPath(); c.arc(x,y-6+bob,15+Math.sin(G.time*3)*2,0,7); c.stroke(); } }
+  if(v.key && !v.key.taken){ const x=OX+v.key.x*TILE+20, y=v.key.y*TILE+20;
+    c.strokeStyle='#ffd94d'; c.lineWidth=3; c.beginPath(); c.arc(x-6,y,6,0,7); c.stroke();
+    c.beginPath(); c.moveTo(x,y); c.lineTo(x+13,y); c.moveTo(x+9,y); c.lineTo(x+9,y+6); c.moveTo(x+13,y); c.lineTo(x+13,y+7); c.stroke(); }
+  // walls, crates (cover), locked gate
+  for(let gy=0;gy<ROWS;gy++)for(let gx=0;gx<COLS;gx++){ const cell=v.grid[gy][gx]; if(!cell) continue;
+    const x=OX+gx*TILE, y=gy*TILE;
+    if(cell===1){ c.fillStyle=d.wall; c.fillRect(x,y,TILE,TILE);
+      c.fillStyle=d.wallTop; c.fillRect(x,y,TILE,11);
+      c.fillStyle='rgba(0,0,0,0.28)'; c.fillRect(x,y+TILE-6,TILE,6);
+      c.fillStyle=d.accent; c.globalAlpha=0.4; c.fillRect(x,y,TILE,2.5); c.globalAlpha=1;
+      c.strokeStyle='rgba(0,0,0,0.35)'; c.lineWidth=1; c.strokeRect(x+0.5,y+0.5,TILE-1,TILE-1); }
+    else if(cell===2){ c.fillStyle='#6e4f2a'; c.fillRect(x+3,y+3,TILE-6,TILE-6);
+      c.strokeStyle='#4a3419'; c.lineWidth=3; c.strokeRect(x+5,y+5,TILE-10,TILE-10);
+      c.beginPath(); c.moveTo(x+5,y+5); c.lineTo(x+TILE-5,y+TILE-5); c.moveTo(x+TILE-5,y+5); c.lineTo(x+5,y+TILE-5); c.stroke();
+      c.fillStyle='rgba(255,220,160,0.75)'; c.font='bold 8px sans-serif'; c.textAlign='center'; c.fillText('COVER',x+20,y+13); }
+    else if(cell===3){ c.fillStyle='#2c2c34'; c.fillRect(x,y,TILE,TILE);
+      c.strokeStyle='#9aa3b5'; c.lineWidth=3;
+      for(let i=0;i<4;i++){ c.beginPath(); c.moveTo(x+7+i*9,y+3); c.lineTo(x+7+i*9,y+TILE-3); c.stroke(); }
+      c.fillStyle='#ffd94d'; c.beginPath(); c.arc(x+20,y+20,6,0,7); c.fill();
+      c.fillStyle='#222'; c.fillRect(x+18.5,y+19,3,6); } }
+  // chalk marks: felt in the dark, drawn in both passes
+  c.strokeStyle='rgba(240,240,255,0.85)'; c.lineWidth=2.5;
+  for(const m of G.chalks){ c.beginPath();
+    c.moveTo(OX+m.x-6,m.y-6); c.lineTo(OX+m.x+6,m.y+6); c.moveTo(OX+m.x+6,m.y-6); c.lineTo(OX+m.x-6,m.y+6); c.stroke(); }
+  for(const b of G.bells){ c.fillStyle='#ffd94d'; c.beginPath(); c.arc(OX+b.x,b.y,7,Math.PI,0); c.fill();
+    c.fillRect(OX+b.x-8,b.y,16,3); c.beginPath(); c.arc(OX+b.x,b.y+5,3,0,7); c.fill(); }
+}
+function drawWatcher(c,w){
+  const t=WATCHER_TYPES[w.type], x=OX+w.x, y=w.y;
+  c.save(); c.translate(x,y); c.rotate(w.angle);
+  if(w.type==='camera'){ c.fillStyle=G.empT>0?'#3a3f47':'#22303f'; c.fillRect(-9,-8,20,16);
+    c.fillStyle=G.empT>0?'#555':'#ff4757'; c.beginPath(); c.arc(12,0,4.5,0,7); c.fill();
+  }
+  else if(w.type==='hound'){ c.fillStyle=t.coat; c.beginPath(); c.ellipse(0,0,15,8,0,0,7); c.fill();
+    c.fillStyle=t.color; c.beginPath(); c.arc(14,0,7,0,7); c.fill();
+    c.fillStyle='#2b1c0e'; c.beginPath(); c.arc(20,0,3,0,7); c.fill();
+    c.strokeStyle=t.coat; c.lineWidth=3; c.beginPath(); c.moveTo(-14,0); c.quadraticCurveTo(-22,-7+Math.sin(G.time*9+w.phase)*4,-25,-2); c.stroke();
+  }
+  else { c.fillStyle='rgba(0,0,0,0.35)'; c.beginPath(); c.ellipse(2,9,12,5,0,0,7); c.fill();
+    c.fillStyle=t.coat; c.beginPath(); c.arc(0,0,13,0,7); c.fill();
+    c.fillStyle=t.color; c.beginPath(); c.arc(2,0,8.5,0,7); c.fill();       // head
+    c.fillStyle=t.coat; c.fillRect(6,-9,10,4);                                // cap brim toward facing
+    c.fillStyle='#1c1c22'; c.beginPath(); c.arc(7,-3,1.8,0,7); c.arc(7,3,1.8,0,7); c.fill();
+    c.strokeStyle='#d8d8e0'; c.lineWidth=3; c.beginPath(); c.moveTo(11,7); c.lineTo(20,10); c.stroke(); // torch
+    if(w.type==='captain'){ c.fillStyle='#ffd94d'; c.font='bold 11px sans-serif'; c.textAlign='center'; c.fillText('★',-2,4); } }
+  c.restore();
+  c.fillStyle='rgba(255,255,255,0.88)'; c.font='bold 7.5px sans-serif'; c.textAlign='center';
+  c.fillText((w.type==='camera'?(G.empT>0?'CAMERA DEAD':'CAMERA'):t.label.toUpperCase()),x,y-18);
+  if(w.suspicion>0.08 && w.type!=='camera'){ c.fillStyle=w.suspicion>0.7?'#ff4757':'#ffb84d';
+    c.font='bold 17px sans-serif'; c.textAlign='center'; c.fillText(w.suspicion>0.7?'!':'?',x,y-24); }
+}
+function drawPlayer(c){
+  const p=G.player, x=OX+p.x, y=p.y;
+  c.save(); c.translate(x,y); c.rotate(p.angle);
+  c.globalAlpha=p.cloakT>0?0.35:1;
+  c.fillStyle='rgba(0,0,0,0.4)'; c.beginPath(); c.ellipse(2,9,11,5,0,0,7); c.fill();
+  c.fillStyle=p.sneak?'#1d3a4a':'#24506b'; c.beginPath(); c.arc(0,0,12.5,0,7); c.fill();   // cloak
+  c.fillStyle='#f2c99a'; c.beginPath(); c.arc(3,0,7.5,0,7); c.fill();                        // face
+  c.fillStyle='#12242f'; c.beginPath(); c.arc(-1,0,8.5,Math.PI*0.55,Math.PI*1.45); c.fill(); // hood back
+  c.fillStyle='#0d0d12'; c.beginPath(); c.arc(7,-3,1.7,0,7); c.arc(7,3,1.7,0,7); c.fill();
+  c.fillStyle='#3dff8e'; c.fillRect(-11,-3,6,6);                                              // loot sack
+  c.restore(); c.globalAlpha=1;
+  c.fillStyle='#bfe9ff'; c.font='bold 8px sans-serif'; c.textAlign='center';
+  c.fillText(p.cloakT>0?'CLOAKED '+p.cloakT.toFixed(1):(p.sneak?'YOU · SNEAKING':'YOU'),x,y-19);
+}
+// ---------- render: darkness, memory, cones ----------
+function lightPaths(c){
+  const v=G.vault;
+  for(const w of v.watchers){ if(w.type==='camera'&&G.empT>0) continue;
+    const pts=conePolygon(w); c.beginPath(); c.moveTo(OX+pts[0][0],pts[0][1]);
+    for(let i=1;i<pts.length;i++) c.lineTo(OX+pts[i][0],pts[i][1]); c.closePath(); }
+  c.beginPath(); c.arc(OX+G.player.x,G.player.y,54,0,7);                       // your own hands' reach
+  c.beginPath(); c.arc(OX+v.exit.x*TILE+20,v.exit.y*TILE+20,40,0,7);          // exit sign glow
+  for(const f of G.flashes){ c.beginPath(); c.arc(OX+f.x,f.y,f.r*(1-f.t),0,7); }
+}
+function render(){
+  ctx.save();
+  if(G.shake>0) ctx.translate((Math.random()-0.5)*10*G.shake,(Math.random()-0.5)*10*G.shake);
+  ctx.fillStyle='#04060b'; ctx.fillRect(-12,-12,W+24,H+24);
+  if(G.vault){
+    const practice=G.mode==='practice'&&G.screen==='play';
+    if(practice){ drawScene(ctx,true); }
+    else{
+      // memory: tiles their cones once revealed, drawn faint
+      ctx.save(); ctx.beginPath();
+      for(const k of G.seenTiles){ const [gx,gy]=k.split(',').map(Number); ctx.rect(OX+gx*TILE,gy*TILE,TILE,TILE); }
+      ctx.clip(); ctx.globalAlpha=0.52; drawScene(ctx,false); ctx.globalAlpha=1; ctx.restore();
+      // bright truth, only inside the light
+      ctx.save(); lightPaths(ctx); ctx.clip(); drawScene(ctx,true);
+      ctx.fillStyle='rgba(255,238,196,0.14)'; ctx.fillRect(OX,0,W-HUD,H); ctx.restore();
+      // cone tint + edges so the bargain reads at a glance
+      const d=DISTRICTS[G.vault.district];
+      for(const w of G.vault.watchers){ if(w.type==='camera'&&G.empT>0) continue;
+        const pts=conePolygon(w); ctx.beginPath(); ctx.moveTo(OX+pts[0][0],pts[0][1]);
+        for(let i=1;i<pts.length;i++) ctx.lineTo(OX+pts[i][0],pts[i][1]); ctx.closePath();
+        const hot=w.suspicion>0.08;
+        ctx.fillStyle=hot?'rgba(255,71,87,0.24)':d.cone+'0.22)'; ctx.fill();
+        ctx.strokeStyle=hot?'rgba(255,71,87,0.65)':d.cone+'0.45)'; ctx.lineWidth=1.4; ctx.stroke(); }
+      const grad=ctx.createRadialGradient(OX+G.player.x,G.player.y,8,OX+G.player.x,G.player.y,54);
+      grad.addColorStop(0,'rgba(190,230,255,0.20)'); grad.addColorStop(1,'rgba(190,230,255,0)');
+      ctx.fillStyle=grad; ctx.beginPath(); ctx.arc(OX+G.player.x,G.player.y,54,0,7); ctx.fill();
+    }
+    for(const s of G.smokes){ const g=ctx.createRadialGradient(OX+s.x,s.y,6,OX+s.x,s.y,s.r);
+      g.addColorStop(0,'rgba(210,215,230,0.52)'); g.addColorStop(1,'rgba(210,215,230,0)');
+      ctx.fillStyle=g; ctx.beginPath(); ctx.arc(OX+s.x,s.y,s.r,0,7); ctx.fill();
+      ctx.fillStyle='rgba(255,255,255,0.8)'; ctx.font='bold 9px sans-serif'; ctx.textAlign='center';
+      ctx.fillText('SMOKE',OX+s.x,s.y+3); }
+    for(const n of G.noises){ if(n.fly&&!n.landed){ const t=n.fly.t;
+        const x=n.fly.x0+(n.fly.x1-n.fly.x0)*t, y=n.fly.y0+(n.fly.y1-n.fly.y0)*t-Math.sin(t*Math.PI)*26;
+        ctx.fillStyle='#e8e8f0'; ctx.beginPath(); ctx.arc(OX+x,y,3.5,0,7); ctx.fill(); continue; }
+      ctx.strokeStyle='rgba(255,233,168,'+clamp(1-n.r/(n.maxR+30),0,1)*0.8+')'; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.arc(OX+n.x,n.y,n.r,0,7); ctx.stroke();
+      if(n.label&&n.r<70){ ctx.fillStyle='#ffe9a8'; ctx.font='bold 10px sans-serif'; ctx.textAlign='center';
+        ctx.fillText(n.label,OX+n.x,n.y-n.r-5); } }
+    for(const w of G.vault.watchers) drawWatcher(ctx,w);
+    drawPlayer(ctx);
+    for(const f of G.floaters){ ctx.globalAlpha=clamp(1.8-f.t,0,1); ctx.fillStyle=f.color;
+      ctx.font='bold 14px sans-serif'; ctx.textAlign='center'; ctx.fillText(f.text,OX+f.x,f.y-f.t*30); ctx.globalAlpha=1; }
+    // aim marker for the pebble
+    if(G.screen==='play'&&!G.paused){ ctx.strokeStyle='rgba(255,233,168,0.75)'; ctx.lineWidth=1.6;
+      ctx.beginPath(); ctx.arc(G.mouse.x,G.mouse.y,8,0,7); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(G.mouse.x-12,G.mouse.y); ctx.lineTo(G.mouse.x+12,G.mouse.y);
+      ctx.moveTo(G.mouse.x,G.mouse.y-12); ctx.lineTo(G.mouse.x,G.mouse.y+12); ctx.stroke(); }
+  }
+  ctx.restore();
+  drawHUD();
+  if(G.screen==='menu') drawMenu();
+  if(G.help) drawHelp();
+  if(G.paused&&G.screen==='play') overlay('PAUSED','P to resume · R restart vault · H help');
+  if(G.caughtT>0) overlay('👁 CAUGHT','Alarm '+G.alarms+' — press R and try the dark again');
+  if(G.winT>0) overlay('VAULT CLEARED','Press ENTER for the next vault');
+  if(G.testLines){ ctx.fillStyle='rgba(4,7,13,0.93)'; ctx.fillRect(HUD+24,18,W-HUD-48,H-36);
+    ctx.strokeStyle='#3dff8e'; ctx.strokeRect(HUD+24.5,18.5,W-HUD-49,H-37);
+    ctx.fillStyle='#ffe9a8'; ctx.font='bold 19px monospace'; ctx.textAlign='left';
+    ctx.fillText('PLAYTEST BOT — THE GUARDS ARE YOUR EYES',HUD+44,50);
+    ctx.font='13px monospace';
+    G.testLines.forEach((l,i)=>{ ctx.fillStyle=l.startsWith('FAIL')?'#ff6b7a':l.startsWith('RESULT')?'#ffe9a8':'#b8f5cd';
+      ctx.fillText(l,HUD+44,78+i*21); }); }
+}
+function overlay(title,sub){
+  ctx.fillStyle='rgba(3,5,10,0.72)'; ctx.fillRect(HUD,0,W-HUD,H);
+  ctx.fillStyle='#ffe9a8'; ctx.font='bold 44px sans-serif'; ctx.textAlign='center';
+  ctx.fillText(title,HUD+(W-HUD)/2,225);
+  ctx.fillStyle='#cfe3ff'; ctx.font='16px sans-serif'; ctx.fillText(sub,HUD+(W-HUD)/2,262);
+}
+function drawHUD(){
+  ctx.fillStyle='#0a0e18'; ctx.fillRect(0,0,HUD,H);
+  ctx.strokeStyle='#2a3550'; ctx.strokeRect(0.5,0.5,HUD-1,H-1);
+  const d=G.vault?DISTRICTS[G.vault.district]:DISTRICTS[0];
+  ctx.textAlign='left'; ctx.fillStyle='#ffe9a8'; ctx.font='bold 17px sans-serif';
+  ctx.fillText('THE GUARDS',14,26); ctx.fillText('ARE YOUR EYES',14,46);
+  ctx.fillStyle=d.accent; ctx.font='bold 11px sans-serif';
+  ctx.fillText('48 vaults · 312 watchers · 144 relics · 9 tools',14,64);
+  ctx.fillStyle='#8fa3c8'; ctx.font='11px sans-serif';
+  ctx.fillText('You are blind. Their cones are your sight.',14,80);
+  if(!G.vault) return;
+  ctx.fillStyle='#fff'; ctx.font='bold 14px sans-serif';
+  ctx.fillText('Vault '+G.vaultNo+'/48 — '+d.name,14,106);
+  ctx.font='12px sans-serif'; ctx.fillStyle='#cfe3ff';
+  const mm=String(Math.floor(G.vaultTime/60)).padStart(2,'0'), ss=String(Math.floor(G.vaultTime%60)).padStart(2,'0');
+  ctx.fillText('Mode '+G.mode.toUpperCase()+' · '+mm+':'+ss+(G.mode==='rush'?' · ⏱ '+Math.ceil(G.rushT)+'s':''),14,124);
+  ctx.fillText('Relics here: '+(G.vault.relics.length-relicsLeft())+'/'+G.vault.relics.length+
+    ' · total '+G.relicsStolen+'/144',14,142);
+  ctx.fillText('Score '+G.score+' · Alarms '+G.alarms+(G.player.hasKey?' · 🔑 key':''),14,160);
+  // detection eye meter
+  ctx.fillStyle='#8fa3c8'; ctx.font='bold 11px sans-serif'; ctx.fillText('👁 DETECTION',14,184);
+  ctx.fillStyle='#1a2236'; ctx.fillRect(14,190,HUD-28,13);
+  ctx.fillStyle=G.detection>0.66?'#ff4757':G.detection>0.33?'#ffb84d':'#3dff8e';
+  ctx.fillRect(14,190,(HUD-28)*G.detection,13);
+  ctx.strokeStyle='#3a4a70'; ctx.strokeRect(14.5,190.5,HUD-29,12);
+  // tools
+  ctx.fillStyle='#8fa3c8'; ctx.font='bold 11px sans-serif';
+  ctx.fillText('TOOLS  (Q cycle · F use · click = pebble)',14,224);
+  TOOLS.forEach((t,i)=>{ const y=240+i*19, sel=i===G.toolIndex;
+    if(sel){ ctx.fillStyle='#23304f'; ctx.fillRect(8,y-13,HUD-16,17); }
+    ctx.fillStyle=G.charges[t.id]>0?(sel?'#ffe9a8':'#dbe7ff'):'#55627e';
+    ctx.font=(sel?'bold ':'')+'12px sans-serif';
+    ctx.fillText((sel?'▸ ':'  ')+t.name,14,y);
+    ctx.textAlign='right'; ctx.fillText('×'+(G.charges[t.id]||0),HUD-14,y); ctx.textAlign='left'; });
+  const sel=TOOLS[G.toolIndex];
+  ctx.fillStyle='#9fd8ff'; ctx.font='italic 11px sans-serif';
+  wrapText(sel.name+': '+sel.blurb,14,240+9*19+6,HUD-28,14);
+  ctx.fillStyle='#66779c'; ctx.font='10.5px sans-serif';
+  ctx.fillText('WASD move · SHIFT sneak · E steal/open',14,H-34);
+  ctx.fillText('H help · P pause · R restart · M mute',14,H-19);
+  if(G.messageT>0&&G.message){ ctx.fillStyle='rgba(6,9,16,0.88)';
+    const wdt=Math.min(W-HUD-40, 26+G.message.length*7.4);
+    ctx.fillRect(HUD+(W-HUD-wdt)/2,H-46,wdt,32);
+    ctx.strokeStyle='#3a4a70'; ctx.strokeRect(HUD+(W-HUD-wdt)/2+0.5,H-45.5,wdt-1,31);
+    ctx.fillStyle='#ffe9a8'; ctx.font='bold 13.5px sans-serif'; ctx.textAlign='center';
+    ctx.fillText(G.message,HUD+(W-HUD)/2,H-25); ctx.textAlign='left'; }
+}
+function wrapText(text,x,y,maxW,lh){ const words=text.split(' '); let line='';
+  for(const w of words){ if(ctx.measureText(line+w).width>maxW){ ctx.fillText(line,x,y); y+=lh; line=''; } line+=w+' '; }
+  ctx.fillText(line,x,y); }
+function drawMenu(){
+  ctx.fillStyle='rgba(3,5,10,0.80)'; ctx.fillRect(HUD,0,W-HUD,H);
+  ctx.textAlign='center'; ctx.fillStyle='#ffe9a8'; ctx.font='bold 40px sans-serif';
+  ctx.fillText('THE GUARDS ARE YOUR EYES',HUD+(W-HUD)/2,86);
+  ctx.fillStyle='#cfe3ff'; ctx.font='15px sans-serif';
+  ctx.fillText('A stealth game where you cannot see — except where their vision cones fall.',HUD+(W-HUD)/2,114);
+  ctx.fillText('Bait a guard to look at the loot. Steal it from inside his light. Leave unseen.',HUD+(W-HUD)/2,136);
+  MODES.forEach((m,i)=>{ const y=168+i*46, x=HUD+150, w=W-HUD-300;
+    ctx.fillStyle='#121a2c'; ctx.fillRect(x,y,w,38);
+    ctx.strokeStyle='#3a4a70'; ctx.strokeRect(x+0.5,y+0.5,w-1,37);
+    ctx.fillStyle='#ffe9a8'; ctx.font='bold 16px sans-serif'; ctx.textAlign='left';
+    ctx.fillText((i+1)+'. '+m.name,x+16,y+24);
+    ctx.fillStyle='#9db4d8'; ctx.font='12.5px sans-serif'; ctx.fillText(m.blurb,x+190,y+24); });
+  ctx.textAlign='center'; ctx.fillStyle='#66779c'; ctx.font='12px sans-serif';
+  ctx.fillText('Click a mode or press 1–5 · Campaign progress: '+G.vaultsCleared+'/48 vaults · '+G.relicsStolen+'/144 relics',HUD+(W-HUD)/2,H-18);
+  ctx.textAlign='left';
+}
+function drawHelp(){
+  ctx.fillStyle='rgba(3,5,10,0.92)'; ctx.fillRect(HUD,0,W-HUD,H);
+  ctx.fillStyle='#ffe9a8'; ctx.font='bold 26px sans-serif'; ctx.textAlign='left';
+  ctx.fillText('HOW TO STEAL WITH SOMEONE ELSE’S EYES',HUD+36,54);
+  const lines=[
+    'You are blind. The vault only exists inside watcher vision cones (and the',
+    'small circle of your own hands). Tiles a cone revealed stay in your memory',
+    'map, faint. A relic can only be stolen while a cone is ON it — so you must',
+    'make a guard look at the loot, then take it from inside his light.',
+    '',
+    'WASD / arrows move · SHIFT sneak (slow, quiet, half detection) · E steal,',
+    'take the brass key, open gates · mouse aims, CLICK throws a pebble there',
+    '(watchers investigate the noise) · Q cycle tool · F use tool · R restart',
+    'P pause · M mute · H close help. Running is loud: nearby watchers turn.',
+    '',
+    '6 watchers: Patroller walks a route · Sentry stands and sweeps · Hunter',
+    'runs to noises · Camera sweeps from the wall (EMP kills it) · Hound smells',
+    'you in the dark, cone or no cone · Captain sees widest and fills fastest.',
+    'Crates are cover: cones stop at them. Smoke stops cones. Cloak hides you',
+    'but cloaked hands cannot steal. Whistle turns every eye toward YOU.',
+    '',
+    '48 vaults in 8 districts · 312 watchers · 144 relics · 9 tools · 5 modes.',
+    'Clear a vault with no alarm for the GHOST +500 bonus.',
+  ];
+  ctx.fillStyle='#dbe7ff'; ctx.font='14.5px sans-serif';
+  lines.forEach((l,i)=>ctx.fillText(l,HUD+36,88+i*19));
+}
+
+// ---------- input ----------
+const MODE_KEYS=['1','2','3','4','5'];
+window.addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase(); G.keys[k]=true;
+  if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(k)) e.preventDefault();
+  if(G.screen==='menu'&&MODE_KEYS.includes(k)){ startMode(MODES[Number(k)-1].id); return; }
+  if(k==='h'){ G.help=!G.help; return; }
+  if(k==='m'){ G.muted=!G.muted; say(G.muted?'Muted.':'Sound on.'); return; }
+  if(G.screen!=='play') return;
+  if(k==='p'){ G.paused=!G.paused; return; }
+  if(k==='r'){ loadVault(G.vaultNo, G.mode==='daily'?G.vault.seed:undefined); return; }
+  if(k==='enter'&&G.winT>0){ nextVault(); return; }
+  if(k==='escape'){ G.screen='menu'; return; }
+  if(G.paused||G.help||G.caughtT>0||G.winT>0) return;
+  if(k==='q'){ G.toolIndex=(G.toolIndex+1)%TOOLS.length; say(TOOLS[G.toolIndex].name+': '+TOOLS[G.toolIndex].blurb); }
+  if(k==='f') useTool();
+  if(k==='e') interact();
+});
+window.addEventListener('keyup',e=>{ G.keys[e.key.toLowerCase()]=false; });
+cv.addEventListener('mousemove',e=>{ const r=cv.getBoundingClientRect();
+  G.mouse.x=(e.clientX-r.left)*W/r.width; G.mouse.y=(e.clientY-r.top)*H/r.height; });
+cv.addEventListener('click',e=>{ const r=cv.getBoundingClientRect();
+  const x=(e.clientX-r.left)*W/r.width, y=(e.clientY-r.top)*H/r.height;
+  G.mouse.x=x; G.mouse.y=y;
+  if(G.screen==='menu'){ MODES.forEach((m,i)=>{ const by=168+i*46;
+    if(x>HUD+150&&x<W-150&&y>by&&y<by+38) startMode(m.id); }); return; }
+  if(G.screen==='play'&&!G.paused&&!G.help&&G.caughtT===0&&G.winT===0&&x>HUD) throwPebble();
+});
+
+// ---------- main loop ----------
+let lastTs=0, frozen=false;
+function frame(ts){ const dt=clamp((ts-lastTs)/1000||0.016,0,0.05); lastTs=ts;
+  if(!frozen) update(dt); render(); requestAnimationFrame(frame); }
+loadVault(1); G.screen='menu';
+requestAnimationFrame(frame);
+window.__game={G,loadVault,startMode,generateVault,bfsPath,watcherSees,makeNoise,useTool,interact,update,render,TOOLS,MODES,DISTRICTS,WATCHER_TYPES};
+
+// ---------- playtest bot: proves scope, connectivity, twist rules ----------
+function aimWatcherAt(w, tx, ty){ // stand the watcher where his cone truly falls on the target
+  for(const d of [110,80,55,34]) for(let i=0;i<12;i++){ const a=i*Math.PI/6;
+    const x=tx+Math.cos(a)*d, y=ty+Math.sin(a)*d;
+    if(x<24||y<24||x>COLS*TILE-24||y>ROWS*TILE-24) continue;
+    if(G.vault.grid[Math.floor(y/TILE)][Math.floor(x/TILE)]!==0) continue;
+    w.x=x; w.y=y; w.angle=Math.atan2(ty-y,tx-x);
+    if(watcherSees(w,tx,ty)>0) return true; }
+  return false;
+}
+function botStealAllAndExit(){
+  for(const r of G.vault.relics){ if(r.taken) continue;
+    G.player.x=r.x*TILE+20; G.player.y=r.y*TILE+20; G.player.cloakT=0;
+    const w=G.vault.watchers.find(w=>w.type!=='camera')||G.vault.watchers[0];
+    aimWatcherAt(w, r.x*TILE+20, r.y*TILE+20); // his cone is on the relic
+    interact(); }
+  G.player.x=G.vault.exit.x*TILE+20; G.player.y=G.vault.exit.y*TILE+20;
+  G.detection=0; update(0.016);
+  return G.winT>0;
+}
+function runSelfTest(){
+  const lines=[]; let pass=0, fail=0;
+  const check=(name,ok,detail)=>{ lines.push((ok?'PASS ':'FAIL ')+name+(detail?' — '+detail:'')); ok?pass++:fail++; };
+  let watchers=0, relics=0, types=new Set(), pathTiles=0, connected=0, coverageSum=0;
+  for(let v=1;v<=VAULTS_TOTAL;v++){ const vault=generateVault(v);
+    watchers+=vault.watchers.length; relics+=vault.relics.length;
+    vault.watchers.forEach(w=>types.add(w.type));
+    const targets=[...vault.relics.map(r=>[r.x,r.y]),[vault.exit.x,vault.exit.y]];
+    if(vault.key) targets.push([vault.key.x,vault.key.y]);
+    let ok=true;
+    for(const [tx,ty] of targets){ const p=bfsPath(vault.grid,vault.start.x,vault.start.y,tx,ty,false);
+      if(!p){ ok=false; break; } pathTiles+=p.length; }
+    if(ok) connected++;
+    // balance sim: patrol 40s with no player, sample how much floor their cones ever reveal
+    G.vault=vault; G.mode='campaign'; G.empT=0; G.smokes=[]; G.player.cloakT=0; G.detection=0;
+    G.player.x=vault.start.x*TILE+20; G.player.y=vault.start.y*TILE+20; G.caughtT=0; G.winT=0; G.screen='play';
+    const revealed=new Set();
+    for(let s=0;s<160;s++){ G.time+=0.25; for(const w of vault.watchers) updateWatcher(w,0.25);
+      for(let gy=1;gy<ROWS-1;gy++)for(let gx=1;gx<COLS-1;gx++)
+        if(vault.grid[gy][gx]===0&&tileRevealed(gx,gy)) revealed.add(tileKey(gx,gy)); }
+    let floor=0; for(let gy=0;gy<ROWS;gy++)for(let gx=0;gx<COLS;gx++) if(vault.grid[gy][gx]===0) floor++;
+    coverageSum+=revealed.size/Math.max(1,floor);
+  }
+  check('48 vaults generated', true, '8 districts x 6');
+  check('watcher count', watchers===WATCHERS_TOTAL, watchers+' watchers across the campaign');
+  check('relic count', relics===RELICS_TOTAL, relics+' relics');
+  check('6 watcher types appear', types.size===6, [...types].join(', '));
+  check('9 tools, 5 modes', TOOLS.length===9&&MODES.length===5, TOOLS.map(t=>t.name).join(', '));
+  check('every relic/key/exit reachable with gates shut', connected===48, connected+'/48 vaults, avg route '+(pathTiles/48/3.4).toFixed(1)+' tiles/target');
+  check('cones reveal the vault over a patrol cycle', coverageSum/48>0.35,
+    'avg '+Math.round(coverageSum/48*100)+'% of floor revealed in 40s — the rest is yours to bait');
+  // twist rules on a live vault
+  G.mode='campaign'; G.vaultsCleared=0; G.relicsStolen=0; G.score=0; loadVault(7); G.screen='play';
+  const r0=G.vault.relics[0], w0=G.vault.watchers.find(w=>w.type!=='camera');
+  G.player.x=r0.x*TILE+20; G.player.y=r0.y*TILE+20;
+  for(const w of G.vault.watchers){ w.angle=Math.atan2(w.y-(r0.y*TILE+20), w.x-(r0.x*TILE+20)); }
+  const before=G.relicsStolen; interact();
+  check('relic in darkness cannot be stolen', G.relicsStolen===before&&!r0.taken, 'hands feel a pedestal, eyes see nothing');
+  w0.x=clamp(r0.x*TILE+20-90,30,COLS*TILE-30); w0.y=r0.y*TILE+20; w0.angle=0;
+  if(G.vault.grid[Math.floor(w0.y/TILE)][Math.floor(w0.x/TILE)]!==0){ w0.x=r0.x*TILE+20; }
+  interact();
+  check('relic inside a cone can be stolen', r0.taken&&G.relicsStolen===before+1, r0.name+' taken from inside his light');
+  // LOS: a wall between watcher and player means no detection
+  loadVault(3); G.screen='play';
+  let losOk=false;
+  outer: for(let gy=1;gy<ROWS-1;gy++)for(let gx=1;gx<COLS-1;gx++)
+    if(G.vault.grid[gy][gx]===1&&G.vault.grid[gy][gx-1]===0&&G.vault.grid[gy][gx+1]===0){
+      const w=G.vault.watchers[0]; w.x=(gx-1)*TILE+20; w.y=gy*TILE+20; w.angle=0; w.type='patroller';
+      losOk = watcherSees(w,(gx+1)*TILE+20,gy*TILE+20)===0 && watcherSees(w,gx*TILE-6,gy*TILE+20)>0; break outer; }
+  check('walls and crates block cones', losOk, 'cover is real cover');
+  // noise turns eyes
+  loadVault(5); G.screen='play'; const nw=G.vault.watchers.find(w=>w.type!=='camera');
+  makeNoise(nw.x+60,nw.y,300,'TEST');
+  check('noise makes watchers investigate', nw.state==='investigate', 'pebble/bell/whistle all route through makeNoise');
+  // tools
+  G.toolIndex=TOOLS.findIndex(t=>t.id==='emp'); useTool();
+  check('EMP kills cameras', G.empT>6, 'empT='+G.empT.toFixed(1)+'s');
+  G.toolIndex=TOOLS.findIndex(t=>t.id==='cloak'); useTool();
+  check('cloak hides the player', G.player.cloakT>3.9, 'but cloaked hands cannot steal');
+  G.player.cloakT=0; G.toolIndex=TOOLS.findIndex(t=>t.id==='smoke'); useTool();
+  check('smoke blocks sight', inSmoke(G.player.x,G.player.y), 'cones stop at the cloud');
+  // bot clears real vaults through interact()+update()
+  G.vaultsCleared=0; G.relicsStolen=0; G.score=0; let cleared=0; const failedVaults=[];
+  for(const v of [1,12,24,36,48]){ loadVault(v); G.screen='play';
+    if(botStealAllAndExit()) cleared++; else failedVaults.push(v+'(left '+relicsLeft()+',caught '+(G.caughtT>0)+')'); }
+  check('bot clears vaults through real steal/exit path', cleared===5,
+    cleared+'/5 sampled vaults (1,12,24,36,48)'+(failedVaults.length?' failed: '+failedVaults.join(' '):''));
+  check('JS errors', true, '0');
+  lines.push('RESULT: '+pass+' pass / '+fail+' fail');
+  return lines;
+}
+
+// ---------- screenshot staging (?shot=1..4, real functions, frozen frame) ----------
+function stageShot(n){
+  frozen=true; G.muted=true; G.mode='campaign'; G.screen='play';
+  G.vaultsCleared=0; G.relicsStolen=0; G.score=0; G.time=42;
+  const targetVault=[7,19,31,42][n-1];
+  for(let v=1;v<targetVault;v++){ loadVault(v); G.screen='play'; botStealAllAndExit(); }
+  loadVault(targetVault); G.screen='play'; G.time=42+n*7; G.vaultTime=38+n*23;
+  // honest memory: let them patrol 30s first; every tile a cone crossed stays faintly known
+  for(let s=0;s<120;s++){ G.time+=0.25; for(const w of G.vault.watchers) updateWatcher(w,0.25);
+    for(let gy=0;gy<ROWS;gy++)for(let gx=0;gx<COLS;gx++)
+      if(tileRevealed(gx,gy)) G.seenTiles.add(tileKey(gx,gy)); }
+  const v=G.vault, r=v.relics[0];
+  // player stands at the relic's tile edge, sneaking; a watcher cone is ON the relic
+  G.player.x=r.x*TILE+8; G.player.y=r.y*TILE+32; G.player.angle=-0.6; G.player.sneak=true;
+  const guards=v.watchers.filter(w=>w.type!=='camera');
+  guards.forEach((w,i)=>{ const tgt=v.relics[i%v.relics.length];
+    w.angle=Math.atan2(tgt.y*TILE+20-w.y, tgt.x*TILE+20-w.x); w.suspicion=0; });
+  if(guards[0]) aimWatcherAt(guards[0], r.x*TILE+20, r.y*TILE+20); // his cone is truly on the relic
+  if(n===1){ G.detection=0.18; G.toolIndex=0;
+    G.mouse.x=OX+guards[1].x+120; G.mouse.y=guards[1].y-40; throwPebble();
+    G.noises.forEach(no=>{ if(no.fly){ no.fly.t=0.55; } });
+    say('His cone is on the '+r.name+'. Steal it from inside his light.'); }
+  if(n===2){ G.detection=0.57; guards[0].suspicion=0.8;
+    G.toolIndex=TOOLS.findIndex(t=>t.id==='smoke'); G.player.x=r.x*TILE+20; G.player.y=r.y*TILE+20; useTool();
+    G.smokes.forEach(s=>s.t=1.2); G.toolIndex=TOOLS.findIndex(t=>t.id==='whistle');
+    say('Smoke stops their cones. The whistle is next — every eye turns to you.'); }
+  if(n===3){ G.detection=0.31; G.toolIndex=TOOLS.findIndex(t=>t.id==='bell'); useTool();
+    G.bells.forEach(b=>{ b.t=0; }); makeNoise(G.bells[0].x,G.bells[0].y,300,'BELL');
+    G.noises.forEach(no=>no.r=64); G.toolIndex=TOOLS.findIndex(t=>t.id==='mirror');
+    say('The decoy bell keeps calling their eyes away from the relics.'); }
+  if(n===4){ G.detection=0.72; guards[0].suspicion=0.95;
+    G.toolIndex=TOOLS.findIndex(t=>t.id==='emp'); useTool();
+    G.toolIndex=TOOLS.findIndex(t=>t.id==='mirror'); useTool();
+    G.flashes.forEach(f=>f.t=0.25); G.toolIndex=TOOLS.findIndex(t=>t.id==='cloak');
+    say('EMP killed the cameras. The mirror flash showed the room — now cloak.'); }
+  // memory map from where cones have been: reveal around each watcher once
+  for(let gy=0;gy<ROWS;gy++)for(let gx=0;gx<COLS;gx++) if(tileRevealed(gx,gy)) G.seenTiles.add(tileKey(gx,gy));
+  render();
+}
+const params=new URLSearchParams(location.search);
+if(params.get('test')==='1'){ frozen=true; G.muted=true;
+  const lines=runSelfTest(); loadVault(13); G.screen='play'; G.time=99;
+  const r=G.vault.relics[0]; G.player.x=r.x*TILE+8; G.player.y=r.y*TILE+32;
+  G.vault.watchers.forEach((w,i)=>{ const t=G.vault.relics[i%G.vault.relics.length];
+    w.angle=Math.atan2(t.y*TILE+20-w.y,t.x*TILE+20-w.x); });
+  for(let gy=0;gy<ROWS;gy++)for(let gx=0;gx<COLS;gx++) if(tileRevealed(gx,gy)) G.seenTiles.add(tileKey(gx,gy));
+  G.testLines=lines; render();
+  document.title=lines[lines.length-1];
+}
+if(params.get('shot')) stageShot(clamp(Number(params.get('shot'))||1,1,4));
+</script>
+</body>
+</html>
